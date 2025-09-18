@@ -83,7 +83,7 @@ sk_sp<SkImage> KawaseBlurFilter::generate(SkiaGpuContext* context, const uint32_
         return input;
     }
 
-    constexpr float kMeltInputScale = 0.5f;
+    constexpr float kMeltInputScale = 0.2f;
     constexpr float kMeltStrengthScale = 1.0f;
     constexpr uint32_t kMeltMaxPasses = 8;
     constexpr uint32_t kMeltMinPasses = 4;
@@ -95,8 +95,11 @@ sk_sp<SkImage> KawaseBlurFilter::generate(SkiaGpuContext* context, const uint32_
     float radiusByPasses = tmpRadius / (float)numberOfPasses;
 
     // create blur surface with the bit depth and colorspace of the original surface
-    SkImageInfo scaledInfo = input->imageInfo().makeWH(std::ceil(blurRect.width() * kMeltInputScale),
-                                                       std::ceil(blurRect.height() * kMeltInputScale));
+    float minDimension = 8.0f;  // Absolute minimum for blur quality
+    float scaledWidth = std::max(minDimension, std::ceil(blurRect.width() * kMeltInputScale));
+    float scaledHeight = std::max(minDimension, std::ceil(blurRect.height() * kMeltInputScale));
+
+    SkImageInfo scaledInfo = input->imageInfo().makeWH(scaledWidth, scaledHeight);
 
     SkMatrix blurMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
     blurMatrix.postScale(kMeltInputScale, kMeltInputScale);
@@ -111,6 +114,7 @@ sk_sp<SkImage> KawaseBlurFilter::generate(SkiaGpuContext* context, const uint32_
     sk_sp<SkSurface> surface = context->createRenderTarget(scaledInfo);
     LOG_ALWAYS_FATAL_IF(!surface, "%s: Failed to create surface for blurring!", __func__);
     sk_sp<SkImage> tmpBlur = makeImage(surface.get(), &blurBuilder);
+    context->grDirectContext()->flush();
 
     // And now we'll build our chain of scaled blur stages. If there is more than one pass,
     // create a second surface and ping pong between them.
@@ -129,7 +133,9 @@ sk_sp<SkImage> KawaseBlurFilter::generate(SkiaGpuContext* context, const uint32_
             tmpBlur = makeImage(surfaceTwo.get(), &blurBuilder);
             using std::swap;
             swap(surface, surfaceTwo);
+            context->grDirectContext()->flush();
         }
+        context->grDirectContext()->submit();
     }
 
     return tmpBlur;
