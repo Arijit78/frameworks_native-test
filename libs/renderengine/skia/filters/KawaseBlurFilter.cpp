@@ -40,17 +40,40 @@ namespace skia {
 
 KawaseBlurFilter::KawaseBlurFilter(): BlurFilter() {
     SkString blurString(
-        "uniform shader child;"
-        "uniform float in_blurOffset;"
 
-        "half4 main(float2 xy) {"
-            "half4 c = child.eval(xy);"
-            "c += child.eval(xy + float2(+in_blurOffset, +in_blurOffset));"
-            "c += child.eval(xy + float2(+in_blurOffset, -in_blurOffset));"
-            "c += child.eval(xy + float2(-in_blurOffset, -in_blurOffset));"
-            "c += child.eval(xy + float2(-in_blurOffset, +in_blurOffset));"
-            "return half4(c.rgb * 0.2, 1.0);"
-        "}");
+            R"(
+uniform shader child;
+uniform float in_blurOffset;
+
+half3 rgb2hsv(half3 c) {
+    half4 K = half4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    half4 p = c.g < c.b ? half4(c.bg, K.wz) : half4(c.gb, K.xy);
+    half4 q = c.r < p.x ? half4(p.xyw, c.r) : half4(c.r, p.yzx);
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return half3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+half3 hsv2rgb(half3 c) {
+    half4 K = half4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    half3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+half4 main(float2 xy) {
+    half4 c = child.eval(xy);
+    c += child.eval(xy + float2(+in_blurOffset, +in_blurOffset));
+    c += child.eval(xy + float2(+in_blurOffset, -in_blurOffset));
+    c += child.eval(xy + float2(-in_blurOffset, -in_blurOffset));
+    c += child.eval(xy + float2(-in_blurOffset, +in_blurOffset));
+    c *= 0.2;
+
+    half3 hsv = rgb2hsv(c.rgb);
+    hsv.y *= 1.1;
+    c.rgb = hsv2rgb(hsv);
+
+    return c;
+})");
 
     auto [blurEffect, error] = SkRuntimeEffect::MakeForShader(blurString);
     if (!blurEffect) {
@@ -83,12 +106,25 @@ sk_sp<SkImage> KawaseBlurFilter::generate(SkiaGpuContext* context, const uint32_
         return input;
     }
 
-    // Kawase is an approximation of Gaussian, but it behaves differently from it.
-    // A radius transformation is required for approximating them, and also to introduce
-    // non-integer steps, necessary to smoothly interpolate large radii.
-    float tmpRadius = (float)blurRadius / 2.0f;
-    uint32_t numberOfPasses = std::min(kMaxPasses, (uint32_t)ceil(tmpRadius));
-    float radiusByPasses = tmpRadius / (float)numberOfPasses;
+    constexpr uint32_t kMinPasses = 2;
+    constexpr uint32_t kMaxPasses = 12;
+    constexpr float kPassesTransitionStart = 4.0f;
+    constexpr float kPassesTransitionEnd = 40.0f;
+
+    float tmpRadius = (float)blurRadius;
+    uint32_t numberOfPasses;
+
+    if (tmpRadius <= kPassesTransitionStart) {
+        numberOfPasses = kMinPasses;
+    } else if (tmpRadius >= kPassesTransitionEnd) {
+        numberOfPasses = kMaxPasses;
+    } else {
+        float fraction = (tmpRadius - kPassesTransitionStart) /
+                         (kPassesTransitionEnd - kPassesTransitionStart);
+        numberOfPasses = kMinPasses + (uint32_t)std::round((kMaxPasses - kMinPasses) * fraction);
+    }
+
+    float radiusByPasses = (numberOfPasses > 0) ? (tmpRadius / (float)numberOfPasses) : 0.0f;
 
     // create blur surface with the bit depth and colorspace of the original surface
     SkImageInfo scaledInfo = input->imageInfo().makeWH(std::ceil(blurRect.width() * kInputScale),
@@ -113,11 +149,8 @@ sk_sp<SkImage> KawaseBlurFilter::generate(SkiaGpuContext* context, const uint32_
 
     // And now we'll build our chain of scaled blur stages. If there is more than one pass,
     // create a second surface and ping pong between them.
-    sk_sp<SkSurface> surfaceTwo;
-    if (numberOfPasses <= 1) {
-        LOG_ALWAYS_FATAL_IF(tmpBlur == nullptr, "%s: tmpBlur is null", __func__);
-    } else {
-        surfaceTwo = surface->makeSurface(scaledInfo);
+    if (numberOfPasses > 1) {
+        sk_sp<SkSurface> surfaceTwo = context->createRenderTarget(scaledInfo);
         LOG_ALWAYS_FATAL_IF(!surfaceTwo, "%s: Failed to create second blur surface!", __func__);
 
         for (auto i = 1; i < numberOfPasses; i++) {
