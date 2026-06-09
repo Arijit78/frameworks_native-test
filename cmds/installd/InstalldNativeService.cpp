@@ -35,6 +35,9 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <time.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -407,6 +410,197 @@ using PackageLockGuard = std::lock_guard<PackageLock>;
     std::lock_guard lock(mLock)
 
 #endif // GRANULAR_LOCKS
+
+// ---- begin: native app-data tar writer for backup (tarAppData) ----
+
+// ustar block size; matches RestoreEngine.TAR_BLOCK_SIZE.
+static constexpr size_t kTarBlock = 512;
+
+static void tarPutOctal(char* field, size_t len, uint64_t value) {
+    snprintf(field, len, "%0*llo", static_cast<int>(len - 1),
+             static_cast<unsigned long long>(value));
+}
+
+// POSIX ustar header layout:
+//   name[100]   prefix[155]   → effective path = prefix + "/" + name (up to 255 bytes)
+// We split long relative paths at the last '/' that keeps name ≤ 99 bytes and
+// prefix ≤ 154 bytes.  Total usable path length is therefore 254 bytes.
+// Returns false if the path is too long even with splitting (caller skips the entry).
+static bool tarWriteHeader(int fd, const std::string& path, uint64_t size, char type,
+                           time_t mtime) {
+    std::string name = path;
+    std::string prefix;
+
+    // Strip trailing slash from directories before measuring (we add it back after).
+    const bool isDir = (!name.empty() && name.back() == '/');
+    if (isDir) name.pop_back();
+
+    if (name.size() > 99) {
+        // Find the last '/' that lets the tail (name) fit in 99 bytes.
+        const size_t splitAt = name.find('/', name.size() - 100);
+        if (splitAt == std::string::npos) {
+            LOG(WARNING) << "tarAppData: path too long for ustar, skipping (" << name.size()
+                         << " bytes): " << name;
+            return false;
+        }
+        prefix = name.substr(0, splitAt);
+        name   = name.substr(splitAt + 1);
+        // Post-split validation: both halves must fit in their respective fields.
+        if (name.size() > 99 || prefix.size() > 154) {
+            LOG(WARNING) << "tarAppData: path split failed (name=" << name.size()
+                         << " prefix=" << prefix.size() << "), skipping: " << path;
+            return false;
+        }
+    }
+
+    char hdr[kTarBlock];
+    memset(hdr, 0, sizeof(hdr));
+
+    // name field (100 bytes, offset 0)
+    if (isDir) {
+        // Re-add trailing slash for directory entries.
+        memcpy(hdr, name.c_str(), name.size());
+        hdr[name.size()] = '/';
+    } else {
+        memcpy(hdr, name.c_str(), name.size());
+    }
+    // prefix field (155 bytes, offset 345)
+    if (!prefix.empty()) memcpy(hdr + 345, prefix.c_str(), prefix.size());
+
+    tarPutOctal(hdr + 100, 8, type == '5' ? 0755 : 0644); // mode
+    tarPutOctal(hdr + 108, 8, 0);                          // uid (restore re-owns)
+    tarPutOctal(hdr + 116, 8, 0);                          // gid
+    tarPutOctal(hdr + 124, 12, size);                      // size (≤ kTarMaxFileSize = 4 GB)
+    tarPutOctal(hdr + 136, 12, static_cast<uint64_t>(mtime)); // mtime
+    hdr[156] = type;                                        // typeflag
+    memcpy(hdr + 257, "ustar", 5);                         // magic (POSIX)
+    memcpy(hdr + 263, "00", 2);                            // version
+
+    // checksum: byte sum with the checksum field treated as spaces.
+    memset(hdr + 148, ' ', 8);
+    unsigned int sum = 0;
+    for (size_t i = 0; i < kTarBlock; i++) sum += static_cast<unsigned char>(hdr[i]);
+    tarPutOctal(hdr + 148, 8, sum);
+
+    return android::base::WriteFully(fd, hdr, kTarBlock);
+}
+
+// Max per-entry file size accepted on restore (4 GB). Prevents a malicious tar
+// from causing a multi-hour read loop or filling the partition.
+// Per-file size cap (4 GB). Prevents a malicious tar from filling the partition.
+static constexpr uint64_t kTarMaxFileSize  = (uint64_t)4  * 1024 * 1024 * 1024;
+// Total bytes extracted per restore call (8 GB). Bounds overall storage impact.
+static constexpr uint64_t kTarMaxTotalSize = (uint64_t)8  * 1024 * 1024 * 1024;
+// Maximum number of entries (files + dirs) per restore call. Prevents archive bombs.
+static constexpr uint32_t kTarMaxEntries   = 100000;
+
+// Recursively tars `path` into fd. `rel` is the path relative to the archive
+// root (no leading slash). Returns 0 on success, -errno on failure.
+// `ioBuf` is a caller-supplied heap buffer (65536 bytes) so each recursion
+// level does not consume 64 KB of stack.
+static int tarTree(int fd, const std::string& path, const std::string& rel,
+                   bool excludeCache, bool topLevel, std::vector<char>& ioBuf) {
+    std::unique_ptr<DIR, int (*)(DIR*)> dir(opendir(path.c_str()), closedir);
+    if (dir == nullptr) {
+        PLOG(WARNING) << "tarAppData: opendir failed for " << path;
+        return -errno;
+    }
+
+    struct dirent* de;
+    while ((de = readdir(dir.get())) != nullptr) {
+        const char* nm = de->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+
+        // Drop caches when asked (only top-level cache/ and code_cache/).
+        if (topLevel && excludeCache &&
+                (!strcmp(nm, "cache") || !strcmp(nm, "code_cache"))) {
+            continue;
+        }
+
+        const std::string childPath = path + "/" + nm;
+        const std::string childRel = rel.empty() ? std::string(nm) : (rel + "/" + nm);
+
+        // POSIX ustar supports up to 254 bytes via prefix+name split.
+        if (childRel.size() > 254) {
+            LOG(WARNING) << "tarAppData: skipping path > 254 bytes: " << childRel;
+            continue;
+        }
+
+        struct stat sb;
+        if (lstat(childPath.c_str(), &sb) != 0) {
+            PLOG(WARNING) << "tarAppData: lstat failed for " << childPath;
+            continue;
+        }
+
+        if (S_ISLNK(sb.st_mode)) {
+            // Skip symlinks; restoring arbitrary link targets into app data is unsafe.
+            continue;
+        } else if (S_ISDIR(sb.st_mode)) {
+            // Pass with trailing slash so tarWriteHeader records it as a directory entry.
+            if (!tarWriteHeader(fd, childRel + "/", 0, '5', sb.st_mtime)) {
+                // Only fails for genuinely unmappable paths (>254 bytes) or write errors.
+                LOG(WARNING) << "tarAppData: failed to write dir header for " << childRel;
+                continue;
+            }
+            const int rc = tarTree(fd, childPath, childRel, excludeCache, false, ioBuf);
+            if (rc != 0) return rc;
+        } else if (S_ISREG(sb.st_mode)) {
+            unique_fd in(open(childPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (in < 0) {
+                const int err = errno;
+                if (err == ELOOP  ||   // raced: regular file replaced by symlink
+                    err == EACCES ||   // locked db / permission denied
+                    err == ENOENT) {   // raced: file deleted between readdir and open
+                    PLOG(WARNING) << "tarAppData: skipping " << childPath;
+                    continue;
+                }
+                // System-level failures (EMFILE, ENFILE, EIO, ENOMEM, …) mean the
+                // backup is unreliable — abort rather than silently omit files.
+                PLOG(ERROR) << "tarAppData: fatal open error for " << childPath;
+                return -err;
+            }
+            const uint64_t size = static_cast<uint64_t>(sb.st_size);
+            if (!tarWriteHeader(fd, childRel, size, '0', sb.st_mtime)) {
+                LOG(WARNING) << "tarAppData: failed to write file header for " << childRel;
+                continue;
+            }
+
+            uint64_t remaining = size;
+            while (remaining > 0) {
+                const size_t toRead = (size_t)std::min<uint64_t>(ioBuf.size(), remaining);
+                const ssize_t n = read(in, ioBuf.data(), toRead);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    PLOG(WARNING) << "tarAppData: read failed for " << childPath;
+                    return -errno;
+                }
+                if (n == 0) break; // file shrank; zero-fill below
+                if (!android::base::WriteFully(fd, ioBuf.data(), n)) return -EIO;
+                remaining -= n;
+            }
+            // Keep the stream consistent with the header if the file shrank.
+            if (remaining > 0) {
+                // Zero-fill using ioBuf (already heap-allocated by the caller).
+                std::fill(ioBuf.begin(), ioBuf.end(), 0);
+                while (remaining > 0) {
+                    const size_t chunk = (size_t)std::min<uint64_t>(ioBuf.size(), remaining);
+                    if (!android::base::WriteFully(fd, ioBuf.data(), chunk)) return -EIO;
+                    remaining -= chunk;
+                }
+            }
+            // Pad file data to the next 512-byte boundary.
+            const size_t pad = (kTarBlock - (size % kTarBlock)) % kTarBlock;
+            if (pad) {
+                char z[kTarBlock] = {0};
+                if (!android::base::WriteFully(fd, z, pad)) return -EIO;
+            }
+        }
+        // Sockets / fifos / device nodes are intentionally skipped.
+    }
+    return 0;
+}
+
+// ---- end: native app-data tar writer ----
 
 }  // namespace
 
@@ -1718,6 +1912,768 @@ binder::Status InstalldNativeService::snapshotAppData(const std::optional<std::s
 
     return res;
 }
+
+binder::Status InstalldNativeService::tarAppData(const std::optional<std::string>& uuid,
+        const std::string& packageName, int32_t userId, int32_t storageFlags,
+        const ::android::os::ParcelFileDescriptor& outFd, bool excludeCache) {
+    ENFORCE_UID(AID_SYSTEM);
+    ENFORCE_VALID_USER(userId);
+    CHECK_ARGUMENT_UUID(uuid);
+    CHECK_ARGUMENT_PACKAGE_NAME(packageName);
+
+    const int fd = outFd.get();
+    if (fd < 0) {
+        return error("tarAppData received an invalid output fd");
+    }
+
+    // Resolve the data path(s) under the package lock, then release it before
+    // doing any I/O. Holding the lock across potentially hundreds of MB of I/O
+    // would block all other installd package operations for the same user.
+    std::string dataDir;
+    std::vector<std::string> extDirs;
+    {
+        LOCK_PACKAGE_USER();
+        const char* uuid_ = uuid ? uuid->c_str() : nullptr;
+        const char* pkg = packageName.c_str();
+
+        if (storageFlags & FLAG_STORAGE_EXTERNAL) {
+            if (storageFlags & (FLAG_STORAGE_CE | FLAG_STORAGE_DE)) {
+                return error("tarAppData: FLAG_STORAGE_EXTERNAL must not be combined with CE/DE");
+            }
+            static const char* kExtTypes[] = {"data", "obb", "media"};
+            for (const char* extType : kExtTypes) {
+                extDirs.push_back(create_data_media_package_path(uuid_, userId, extType, pkg));
+            }
+        } else {
+            if ((storageFlags & FLAG_STORAGE_CE) && (storageFlags & FLAG_STORAGE_DE)) {
+                return error("tarAppData requires exactly one of FLAG_STORAGE_CE/FLAG_STORAGE_DE");
+            } else if (storageFlags & FLAG_STORAGE_CE) {
+                dataDir = create_data_user_ce_package_path(uuid_, userId, pkg);
+            } else if (storageFlags & FLAG_STORAGE_DE) {
+                dataDir = create_data_user_de_package_path(uuid_, userId, pkg);
+            } else {
+                return error("tarAppData requires FLAG_STORAGE_CE or FLAG_STORAGE_DE");
+            }
+        }
+    } // lock released here
+
+    // Single heap I/O buffer shared across all recursion levels — avoids
+    // allocating 64 KB on the stack per recursion frame.
+    std::vector<char> ioBuf(65536);
+
+    if (!extDirs.empty()) {
+        static const char* kExtLabels[] = {"data", "obb", "media"};
+        for (size_t i = 0; i < extDirs.size(); i++) {
+            struct stat esb;
+            if (lstat(extDirs[i].c_str(), &esb) != 0 || !S_ISDIR(esb.st_mode)) continue;
+            if (!tarWriteHeader(fd, std::string(kExtLabels[i]) + "/", 0, '5', esb.st_mtime)) {
+                return error(StringPrintf("Failed to archive %s", extDirs[i].c_str()));
+            }
+            const int rc = tarTree(fd, extDirs[i], kExtLabels[i], excludeCache,
+                                   /*topLevel=*/true, ioBuf);
+            if (rc != 0) {
+                return error(StringPrintf("Failed to archive %s: %s",
+                        extDirs[i].c_str(), strerror(-rc)));
+            }
+        }
+    } else {
+        struct stat sb;
+        if (lstat(dataDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            const int rc = tarTree(fd, dataDir, "", excludeCache, /*topLevel=*/true, ioBuf);
+            if (rc != 0) {
+                return error(StringPrintf("Failed to archive %s: %s",
+                        dataDir.c_str(), strerror(-rc)));
+            }
+        } else {
+            LOG(INFO) << "tarAppData: no data dir " << dataDir << "; writing empty archive";
+        }
+    }
+
+    // End-of-archive: two zero blocks (RestoreEngine stops at the first).
+    char zero[kTarBlock] = {0};
+    if (!android::base::WriteFully(fd, zero, kTarBlock) ||
+            !android::base::WriteFully(fd, zero, kTarBlock)) {
+        return error("Failed to finalize tar for " + packageName);
+    }
+    return ok();
+}
+
+// ---- begin: native external app-data untar reader for restore ----
+
+// Parses an octal tar field. Returns UINT64_MAX on overflow so callers can
+// reject the entry rather than silently accepting a wrapped value.
+static uint64_t tarReadOctal(const char* field, size_t len) {
+    // Maximum value that can be stored in `len` digits (all '7's):
+    //   len=8  → 07777777  = 2097151
+    //   len=12 → 077777777777 = 8589934591  (~8 GB)
+    // We cap at kTarMaxFileSize (4 GB) anyway, but reject wrap-around values here.
+    static const uint64_t kOctalOverflowSentinel = UINT64_MAX;
+    uint64_t val = 0;
+    size_t i = 0;
+    while (i < len && (field[i] == ' ' || field[i] == '\0')) i++;
+    for (; i < len && field[i] >= '0' && field[i] <= '7'; i++) {
+        // Detect overflow before shifting: if val > (UINT64_MAX - digit) / 8
+        const uint64_t digit = field[i] - '0';
+        if (val > (UINT64_MAX - digit) / 8) return kOctalOverflowSentinel;
+        val = val * 8 + digit;
+    }
+    return val;
+}
+
+// Sanitizes a tar entry path before extraction.
+// `raw` is not required to be NUL-terminated; strnlen stops at maxLen.
+// Any embedded NUL will truncate the name at that point (standard tar behaviour).
+// Rejects: absolute paths after stripping, ".." traversal, lone "." entries,
+//          and all-dot segments ("...", "....").
+static bool tarSanitizeName(const char* raw, size_t maxLen, std::string* out) {
+    const size_t nameLen = strnlen(raw, maxLen);
+    std::string name(raw, nameLen);
+    while (!name.empty() && name[0] == '/') name.erase(name.begin());
+    // Rebuild from validated segments to drop empty components and "." entries.
+    std::string result;
+    for (const auto& seg : android::base::Split(name, "/")) {
+        if (seg.empty() || seg == ".") continue;   // skip empty and lone-dot
+        if (seg == "..")               return false; // traversal
+        // Reject names that are pure dots ("...", "....") — no legitimate use.
+        bool allDots = true;
+        for (char c : seg) { if (c != '.') { allDots = false; break; } }
+        if (allDots) return false;
+        if (!result.empty()) result += '/';
+        result += seg;
+    }
+    if (result.empty()) return false;
+    *out = result;
+    return true;
+}
+
+// Validates a 512-byte ustar header block and reconstructs the full entry path.
+//   - magic at offset 257 must be "ustar" (POSIX: "ustar\000", GNU: "ustar  ")
+//   - stored checksum must match computed checksum
+// On success, sets *outPath to the full path (prefix + "/" + name if prefix present).
+static bool tarValidateHeader(const char hdr[512], std::string* outPath) {
+    // magic[6] at offset 257: POSIX = "ustar\0", GNU = "ustar "
+    // version[2] at offset 263: POSIX = "00", GNU = "  "
+    const bool posix = (memcmp(hdr + 257, "ustar\0", 6) == 0 &&
+                        memcmp(hdr + 263, "00",      2) == 0);
+    const bool gnu   = (memcmp(hdr + 257, "ustar  ", 7) == 0);
+    if (!posix && !gnu) {
+        LOG(WARNING) << "tarRestore: invalid ustar magic/version in tar header";
+        return false;
+    }
+    // Checksum: sum of all 512 bytes with the checksum field (148-155) treated as spaces.
+    unsigned int stored = (unsigned int)tarReadOctal(hdr + 148, 8);
+    unsigned int computed = 0;
+    for (int i = 0; i < 512; i++) {
+        computed += (i >= 148 && i < 156)
+                ? (unsigned char)' '
+                : (unsigned char)hdr[i];
+    }
+    if (computed != stored) {
+        LOG(WARNING) << "tarRestore: checksum mismatch (stored=" << stored
+                     << " computed=" << computed << ")";
+        return false;
+    }
+    // Reconstruct full path from POSIX prefix (offset 345, 155 bytes) + name (offset 0, 100 bytes).
+    const std::string name(hdr,   strnlen(hdr,       100));
+    const std::string pfx (hdr + 345, strnlen(hdr + 345, 155));
+    *outPath = pfx.empty() ? name : (pfx + "/" + name);
+    return true;
+}
+
+static bool tarDrain(int fd, uint64_t count) {
+    char buf[4096];
+    while (count > 0) {
+        const size_t n = (size_t)std::min<uint64_t>(count, sizeof(buf));
+        if (!android::base::ReadFully(fd, buf, n)) return false;
+        count -= n;
+    }
+    return true;
+}
+
+// Creates missing path segments below `base` (which must already exist).
+// Only chowns directories that are newly created; pre-existing shared
+// ancestors (e.g. /data/media/0/Android/data) are left untouched.
+// Unlike tarMkdirsInternal, this function does NOT verify that an EEXIST path
+// is a real directory rather than a symlink. That check is necessary for the
+// internal CE/DE path because app processes own their /data/user/0/<pkg> dirs
+// (DAC) and can create symlinks there. The external path (/data/media/…) has
+// type media_rw_data_file; SELinux grants apps create_file_perms on that type
+// but create_file_perms does NOT include lnk_file, so apps cannot plant symlinks
+// there. The EEXIST-is-a-dir assumption is therefore sound on the external path.
+static bool tarMkdirsExternal(const std::string& base, const std::string& rel, uid_t mediaUid) {
+    std::string cur = base;
+    for (const auto& seg : android::base::Split(rel, "/")) {
+        if (seg.empty()) continue;
+        cur += "/";
+        cur += seg;
+        if (mkdir(cur.c_str(), 0771) == 0) {
+            lchown(cur.c_str(), mediaUid, mediaUid);
+        } else if (errno != EEXIST) {
+            PLOG(WARNING) << "tarMkdirsExternal: mkdir failed for " << cur;
+            return false;
+        }
+    }
+    return true;
+}
+
+binder::Status InstalldNativeService::untarAppDataExternal(
+        const std::optional<std::string>& uuid, const std::string& packageName,
+        int32_t userId, const ::android::os::ParcelFileDescriptor& inFd) {
+    ENFORCE_UID(AID_SYSTEM);
+    ENFORCE_VALID_USER(userId);
+    CHECK_ARGUMENT_UUID(uuid);
+    CHECK_ARGUMENT_PACKAGE_NAME(packageName);
+
+    const int fd = inFd.get();
+    if (fd < 0) {
+        return error("untarAppDataExternal received an invalid input fd");
+    }
+
+    // Resolve paths under lock, release before I/O.
+    std::string dataRoot, obbRoot, mediaRoot;
+    uid_t mediaUid;
+    {
+        LOCK_PACKAGE_USER();
+        const char* uuid_ = uuid ? uuid->c_str() : nullptr;
+        const char* pkg = packageName.c_str();
+        dataRoot  = create_data_media_package_path(uuid_, userId, "data",  pkg);
+        obbRoot   = create_data_media_package_path(uuid_, userId, "obb",   pkg);
+        mediaRoot = create_data_media_package_path(uuid_, userId, "media", pkg);
+        mediaUid  = multiuser_get_uid(userId, AID_MEDIA_RW);
+    }
+
+    std::vector<char> ioBuf(65536);
+    char hdr[kTarBlock];
+    uint32_t entryCount = 0;
+    uint64_t totalExtracted = 0;
+    while (true) {
+        if (!android::base::ReadFully(fd, hdr, kTarBlock)) break;
+        bool allZero = true;
+        for (size_t i = 0; i < kTarBlock; i++) { if (hdr[i]) { allZero = false; break; } }
+        if (allZero) break;
+
+        std::string rawPath;
+        if (!tarValidateHeader(hdr, &rawPath)) {
+            return error("untarAppDataExternal: invalid tar header (bad magic or checksum)");
+        }
+        if (++entryCount > kTarMaxEntries) {
+            return error(StringPrintf("untarAppDataExternal: exceeded max entry count (%u)",
+                    kTarMaxEntries));
+        }
+
+        const uint64_t size = tarReadOctal(hdr + 124, 12);
+        // Reject overflow sentinel from tarReadOctal before computing padded —
+        // (UINT64_MAX + 511) & ~511 would itself overflow.
+        if (size == UINT64_MAX) {
+            return error("untarAppDataExternal: octal overflow in size field");
+        }
+        const uint64_t padded = (size + kTarBlock - 1) & ~((uint64_t)kTarBlock - 1);
+
+// Helper: drain `padded` bytes from fd; any truncation means the stream is
+// unrecoverable, so we treat it as a fatal error in both untar functions.
+#define DRAIN_OR_FAIL(label) \
+    if (!tarDrain(fd, padded)) return error(label ": truncated archive while skipping entry")
+
+        std::string clean;
+        if (!tarSanitizeName(rawPath.c_str(), rawPath.size(), &clean)) {
+            DRAIN_OR_FAIL("untarAppDataExternal");
+            continue;
+        }
+        if (size > kTarMaxFileSize) {
+            LOG(WARNING) << "untarAppDataExternal: skipping oversized entry " << clean
+                         << " (" << size << " bytes)";
+            DRAIN_OR_FAIL("untarAppDataExternal");
+            continue;
+        }
+        // Overflow-safe accumulator check: a + b > limit  ⟺  a > limit - b
+        if (size > kTarMaxTotalSize - totalExtracted) {
+            return error(StringPrintf("untarAppDataExternal: total extracted size would exceed "
+                    "limit (%" PRIu64 " bytes)", kTarMaxTotalSize));
+        }
+        const char type = hdr[156];
+
+        // First path segment selects the external subtree.
+        const auto segs = android::base::Split(clean, "/");
+        const std::string& top = segs[0];
+        std::string root;
+        if      (top == "data")  { root = dataRoot;  }
+        else if (top == "obb")   { root = obbRoot;   }
+        else if (top == "media") { root = mediaRoot; }
+        else { DRAIN_OR_FAIL("untarAppDataExternal"); continue; }
+
+        std::string rest;
+        for (size_t i = 1; i < segs.size(); i++) {
+            if (segs[i].empty()) continue;
+            if (!rest.empty()) rest += "/";
+            rest += segs[i];
+        }
+        std::string dest = rest.empty() ? root : (root + "/" + rest);
+        while (!dest.empty() && dest.back() == '/') dest.pop_back();
+
+        if (type == '5') {  // directory
+            if (!rest.empty() && !tarMkdirsExternal(root, rest, mediaUid)) {
+                return error(StringPrintf("untarAppDataExternal: mkdir failed for %s",
+                        dest.c_str()));
+            } else if (rest.empty()) {
+                // Ensure the package's external root dir exists.
+                // Only chown if we created it — don't touch pre-existing dirs.
+                if (mkdir(root.c_str(), 0771) == 0) {
+                    lchown(root.c_str(), mediaUid, mediaUid);
+                } else if (errno != EEXIST) {
+                    return error(StringPrintf("untarAppDataExternal: mkdir root failed for %s",
+                            root.c_str()));
+                }
+            }
+        } else if (type == '0' || type == '\0') {  // regular file
+            if (!rest.empty()) {
+                const size_t slash = rest.find_last_of('/');
+                if (slash != std::string::npos) {
+                    if (!tarMkdirsExternal(root, rest.substr(0, slash), mediaUid)) {
+                        PLOG(WARNING) << "untarAppDataExternal: mkdir failed for parent of "
+                                      << dest << "; skipping file";
+                        DRAIN_OR_FAIL("untarAppDataExternal");
+                        continue;
+                    }
+                } else {
+                    if (mkdir(root.c_str(), 0771) != 0 && errno != EEXIST) {
+                        DRAIN_OR_FAIL("untarAppDataExternal");
+                        continue;
+                    }
+                }
+            }
+            unique_fd out(open(dest.c_str(),
+                    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0660));
+            if (out.get() < 0) {
+                PLOG(WARNING) << "untarAppDataExternal: open failed for " << dest;
+                DRAIN_OR_FAIL("untarAppDataExternal");
+                continue;
+            }
+            {
+                struct stat outSb;
+                if (fstat(out.get(), &outSb) != 0 || !S_ISREG(outSb.st_mode)) {
+                    PLOG(WARNING) << "untarAppDataExternal: fd not a regular file: " << dest;
+                    DRAIN_OR_FAIL("untarAppDataExternal");
+                    continue;
+                }
+            }
+            uint64_t remaining = size;
+            while (remaining > 0) {
+                const size_t n = (size_t)std::min<uint64_t>(ioBuf.size(), remaining);
+                if (!android::base::ReadFully(fd, ioBuf.data(), n)) {
+                    return error("untarAppDataExternal: short read on file body");
+                }
+                if (!android::base::WriteFully(out.get(), ioBuf.data(), n)) {
+                    return error(StringPrintf("untarAppDataExternal: write failed for %s",
+                            dest.c_str()));
+                }
+                remaining -= n;
+            }
+            if (!tarDrain(fd, padded - size)) {
+                return error("untarAppDataExternal: truncated archive after file body");
+            }
+            fchown(out.get(), mediaUid, mediaUid);
+            fchmod(out.get(), 0660);
+            totalExtracted += size;
+        } else {
+            DRAIN_OR_FAIL("untarAppDataExternal");
+        }
+    }
+#undef DRAIN_OR_FAIL
+
+    return ok();
+}
+
+// ---- end: native external app-data untar reader for restore ----
+
+// ---- begin: native internal app-data untar reader for CE/DE restore ----
+
+// Creates directory segments of `rel` below `base`, chowning each new dir to
+// `uid`. On EEXIST, verifies the existing path is a real directory (not a
+// symlink) — a symlink at any segment would allow an attacker to redirect
+// subsequent file writes outside the app's data dir.
+static bool tarMkdirsInternal(const std::string& base, const std::string& rel, uid_t uid) {
+    std::string cur = base;
+    for (const auto& seg : android::base::Split(rel, "/")) {
+        if (seg.empty()) continue;
+        cur += "/";
+        cur += seg;
+        if (mkdir(cur.c_str(), 0700) == 0) {
+            // Newly created: chown via fd to avoid TOCTOU on the path.
+            unique_fd dfd(open(cur.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+            if (dfd.get() >= 0) {
+                fchown(dfd.get(), uid, uid);
+            } else {
+                PLOG(WARNING) << "untarAppData: open dir for chown failed: " << cur;
+            }
+        } else if (errno == EEXIST) {
+            // Verify it is a real directory, not a symlink left by the app process.
+            struct stat sb;
+            if (lstat(cur.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+                LOG(WARNING) << "untarAppData: path is not a directory: " << cur;
+                return false;
+            }
+        } else {
+            PLOG(WARNING) << "untarAppData: mkdir failed for " << cur;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Restores internal CE or DE app data by untarring directly into the live
+// package data dir. This must run inside installd: system_server is not
+// permitted to write app data under /data/user[/_de].
+// Exactly one of FLAG_STORAGE_CE / FLAG_STORAGE_DE must be set.
+binder::Status InstalldNativeService::untarAppData(
+        const std::optional<std::string>& uuid, const std::string& packageName,
+        int32_t userId, int32_t storageFlags, int32_t appId, const std::string& seInfo,
+        const ::android::os::ParcelFileDescriptor& inFd) {
+    ENFORCE_UID(AID_SYSTEM);
+    ENFORCE_VALID_USER(userId);
+    CHECK_ARGUMENT_UUID(uuid);
+    CHECK_ARGUMENT_PACKAGE_NAME(packageName);
+    CHECK_ARGUMENT_APP_ID(appId);
+
+    const bool ce = (storageFlags & FLAG_STORAGE_CE);
+    const bool de = (storageFlags & FLAG_STORAGE_DE);
+    if (ce == de) {
+        return error("untarAppData requires exactly one of FLAG_STORAGE_CE/FLAG_STORAGE_DE");
+    }
+
+    const int fd = inFd.get();
+    if (fd < 0) {
+        return error("untarAppData received an invalid input fd");
+    }
+
+    // Resolve the data path and clear stale data under lock, then release
+    // before the I/O loop — holding LOCK_PACKAGE_USER across hundreds of MB
+    // of pipe I/O would block all other installd operations on this package.
+    std::string base;
+    {
+        LOCK_PACKAGE_USER();
+        const char* uuid_ = uuid ? uuid->c_str() : nullptr;
+        const char* pkg = packageName.c_str();
+        base = ce ? create_data_user_ce_package_path(uuid_, userId, pkg)
+                  : create_data_user_de_package_path(uuid_, userId, pkg);
+
+        // Clear stale data directly (delete_dir_contents) rather than calling
+        // clearAppData(), which would call LOCK_PACKAGE_USER() again.
+        // UserReadLock uses std::shared_mutex: recursive lock_shared() from the
+        // same thread is undefined behaviour in C++17, so we must not re-enter it.
+        if (delete_dir_contents(base, false /* ignore_if_missing */) != 0) {
+            return error("untarAppData: failed to clear " + base);
+        }
+        // Also strip the inode-tracking xattrs so a subsequent CE lookup doesn't
+        // chase a stale inode — mirrors what clearAppData() does for full clears.
+        if (ce) {
+            remove_path_xattr(base, kXattrInodeCache);
+            remove_path_xattr(base, kXattrInodeCodeCache);
+        }
+    } // lock released here
+
+    const uid_t uid = multiuser_get_uid(userId, appId);
+    std::vector<char> ioBuf(65536);
+    char hdr[kTarBlock];
+    uint32_t entryCount = 0;
+    uint64_t totalExtracted = 0;
+    while (true) {
+        if (!android::base::ReadFully(fd, hdr, kTarBlock)) break;
+        bool allZero = true;
+        for (size_t i = 0; i < kTarBlock; i++) { if (hdr[i]) { allZero = false; break; } }
+        if (allZero) break;
+
+        std::string rawPath;
+        if (!tarValidateHeader(hdr, &rawPath)) {
+            return error("untarAppData: invalid tar header (bad magic or checksum)");
+        }
+        if (++entryCount > kTarMaxEntries) {
+            return error(StringPrintf("untarAppData: exceeded max entry count (%u)",
+                    kTarMaxEntries));
+        }
+
+        const uint64_t size = tarReadOctal(hdr + 124, 12);
+        if (size == UINT64_MAX) {
+            return error("untarAppData: octal overflow in size field");
+        }
+        const uint64_t padded = (size + kTarBlock - 1) & ~((uint64_t)kTarBlock - 1);
+
+#define DRAIN_OR_FAIL(label) \
+    if (!tarDrain(fd, padded)) return error(label ": truncated archive while skipping entry")
+
+        std::string clean;
+        if (!tarSanitizeName(rawPath.c_str(), rawPath.size(), &clean)) {
+            DRAIN_OR_FAIL("untarAppData");
+            continue;
+        }
+        if (size > kTarMaxFileSize) {
+            LOG(WARNING) << "untarAppData: skipping oversized entry " << clean
+                         << " (" << size << " bytes)";
+            DRAIN_OR_FAIL("untarAppData");
+            continue;
+        }
+        if (size > kTarMaxTotalSize - totalExtracted) {
+            return error(StringPrintf("untarAppData: total extracted size would exceed "
+                    "limit (%" PRIu64 " bytes)", kTarMaxTotalSize));
+        }
+        const char type = hdr[156];
+
+        while (!clean.empty() && clean.back() == '/') clean.pop_back();
+        if (clean.empty()) { DRAIN_OR_FAIL("untarAppData"); continue; }
+
+        const std::string dest = base + "/" + clean;
+
+        if (type == '5') {  // directory
+            if (!tarMkdirsInternal(base, clean, uid)) {
+                return error(StringPrintf("untarAppData: mkdir failed under %s", base.c_str()));
+            }
+        } else if (type == '0' || type == '\0') {  // regular file
+            const size_t slash = clean.find_last_of('/');
+            if (slash != std::string::npos) {
+                if (!tarMkdirsInternal(base, clean.substr(0, slash), uid)) {
+                    return error(StringPrintf("untarAppData: mkdir failed under %s", base.c_str()));
+                }
+            }
+            unique_fd out(open(dest.c_str(),
+                    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
+            if (out.get() < 0) {
+                PLOG(WARNING) << "untarAppData: open failed for " << dest << ", skipping";
+                DRAIN_OR_FAIL("untarAppData");
+                continue;
+            }
+            {
+                struct stat outSb;
+                if (fstat(out.get(), &outSb) != 0 || !S_ISREG(outSb.st_mode)) {
+                    PLOG(WARNING) << "untarAppData: fd not a regular file: " << dest;
+                    DRAIN_OR_FAIL("untarAppData");
+                    continue;
+                }
+            }
+            uint64_t remaining = size;
+            while (remaining > 0) {
+                const size_t n = (size_t)std::min<uint64_t>(ioBuf.size(), remaining);
+                if (!android::base::ReadFully(fd, ioBuf.data(), n)) {
+                    return error("untarAppData: short read on file body");
+                }
+                if (!android::base::WriteFully(out.get(), ioBuf.data(), n)) {
+                    return error(StringPrintf("untarAppData: write failed for %s", dest.c_str()));
+                }
+                remaining -= n;
+            }
+            if (!tarDrain(fd, padded - size)) {
+                return error("untarAppData: truncated archive after file body");
+            }
+            fchown(out.get(), uid, uid);
+            totalExtracted += size;
+        } else {
+            DRAIN_OR_FAIL("untarAppData");
+        }
+    }
+#undef DRAIN_OR_FAIL
+
+    // Re-apply the SELinux label and ownership across the whole data dir.
+    // Call the Locked variant directly to avoid re-entering LOCK_PACKAGE_USER
+    // from within the same function (which is formally undefined on shared_mutex).
+    LOCK_PACKAGE_USER();
+    return restoreconAppDataLocked(uuid, packageName, userId, storageFlags, appId, seInfo);
+}
+
+// ---- end: native internal app-data untar reader for CE/DE restore ----
+
+// ---- begin: installd-owned .vbak archive I/O on user-visible storage ----
+// ---- begin: installd-owned .vbak archive I/O on user-visible storage ----
+// These three methods let system_server hand off ALL /data/media access to
+// installd. system_server only ever holds an fd that installd opened (a read
+// fd it passes in on publish, or a read fd installd returns on open) -- it
+// never names a /data/media path itself. That lets the system_server domain
+// drop media_rw_data_file entirely; it needs only `allow system_server
+// installd:fd use` to read through the returned descriptor.
+
+// archiveId is used as a single filename component; reject anything that could
+// escape the AppDataBackup directory or smuggle control characters.
+static bool isValidArchiveId(const std::string& archiveId) {
+    if (archiveId.empty() || archiveId.size() > 128) return false;
+    if (archiveId.find('/') != std::string::npos) return false;
+    if (archiveId == "." || archiveId == "..") return false;
+    for (unsigned char c : archiveId) {
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+// Reads a fully-assembled .vbak from inFd (opened by system_server on a path it
+// owns, e.g. its own staging dir) and writes it to
+// /data/media/<userId>/AppDataBackup/<archiveId>.vbak. installd performs the
+// media write so system_server needs no media_rw_data_file write/create.
+binder::Status InstalldNativeService::publishBackupArchive(
+        int32_t userId, const std::string& archiveId,
+        const ::android::os::ParcelFileDescriptor& inFd) {
+    ENFORCE_UID(AID_SYSTEM);
+    ENFORCE_VALID_USER(userId);
+    if (!isValidArchiveId(archiveId)) {
+        return error("publishBackupArchive: invalid archiveId");
+    }
+    const int srcFd = inFd.get();
+    if (srcFd < 0) {
+        return error("publishBackupArchive received an invalid input fd");
+    }
+
+    const uid_t mediaUid = multiuser_get_uid(userId, AID_MEDIA_RW);
+    const std::string backupDir =
+            StringPrintf("/data/media/%d/AppDataBackup", userId);
+    const std::string destPath = backupDir + "/" + archiveId + ".vbak";
+    const std::string tmpPath  = destPath + ".tmp";
+
+    if (mkdir(backupDir.c_str(), 0771) != 0 && errno != EEXIST) {
+        return error(StringPrintf("publishBackupArchive: mkdir %s failed: %s",
+                backupDir.c_str(), strerror(errno)));
+    }
+
+    // O_NOFOLLOW: never follow a symlink an attacker planted at the dest path.
+    unique_fd destFd(open(tmpPath.c_str(),
+            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0660));
+    if (destFd.get() < 0) {
+        return error(StringPrintf("publishBackupArchive: cannot create %s: %s",
+                tmpPath.c_str(), strerror(errno)));
+    }
+
+    char buf[65536];
+    uint64_t totalWritten = 0;
+    while (true) {
+        const ssize_t n = read(srcFd, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            unlink(tmpPath.c_str());
+            return error(StringPrintf("publishBackupArchive: read error: %s",
+                    strerror(errno)));
+        }
+        totalWritten += (uint64_t)n;
+        if (totalWritten > kTarMaxTotalSize) {
+            unlink(tmpPath.c_str());
+            return error(StringPrintf("publishBackupArchive: input exceeds size "
+                    "limit (%" PRIu64 " bytes)", kTarMaxTotalSize));
+        }
+        if (!android::base::WriteFully(destFd.get(), buf, (size_t)n)) {
+            unlink(tmpPath.c_str());
+            return error(StringPrintf("publishBackupArchive: write error: %s",
+                    strerror(errno)));
+        }
+    }
+
+    if (fsync(destFd.get()) != 0) {
+        unlink(tmpPath.c_str());
+        return error(StringPrintf("publishBackupArchive: fsync failed: %s",
+                strerror(errno)));
+    }
+    fchown(destFd.get(), mediaUid, mediaUid);
+    fchmod(destFd.get(), 0660);
+    destFd.reset();  // close before rename
+
+    if (rename(tmpPath.c_str(), destPath.c_str()) != 0) {
+        unlink(tmpPath.c_str());
+        return error(StringPrintf("publishBackupArchive: rename failed: %s",
+                strerror(errno)));
+    }
+    return ok();
+}
+
+// Opens an existing .vbak read-only and returns the fd to system_server, which
+// reads/decrypts/extracts through it. system_server needs no media read perm --
+// the open() is performed by installd, and the receiver only needs fd:use.
+binder::Status InstalldNativeService::openBackupArchive(
+        int32_t userId, const std::string& archiveId,
+        ::android::os::ParcelFileDescriptor* _aidl_return) {
+    ENFORCE_UID(AID_SYSTEM);
+    ENFORCE_VALID_USER(userId);
+    if (!isValidArchiveId(archiveId)) {
+        return error("openBackupArchive: invalid archiveId");
+    }
+    const std::string path = StringPrintf(
+            "/data/media/%d/AppDataBackup/%s.vbak", userId, archiveId.c_str());
+
+    // O_NOFOLLOW: refuse to open through a symlink planted at this path.
+    unique_fd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (fd.get() < 0) {
+        return error(StringPrintf("openBackupArchive: cannot open %s: %s",
+                path.c_str(), strerror(errno)));
+    }
+    struct stat sb;
+    if (fstat(fd.get(), &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        return error(StringPrintf("openBackupArchive: %s is not a regular file",
+                path.c_str()));
+    }
+    *_aidl_return = ::android::os::ParcelFileDescriptor(std::move(fd));
+    return ok();
+}
+
+// Deletes /data/media/<userId>/AppDataBackup/<archiveId>.vbak. installd owns the
+// unlink so system_server needs no media_rw_data_file unlink.
+binder::Status InstalldNativeService::deleteBackupArchive(
+        int32_t userId, const std::string& archiveId) {
+    ENFORCE_UID(AID_SYSTEM);
+    ENFORCE_VALID_USER(userId);
+    if (!isValidArchiveId(archiveId)) {
+        return error("deleteBackupArchive: invalid archiveId");
+    }
+    const std::string path = StringPrintf(
+            "/data/media/%d/AppDataBackup/%s.vbak", userId, archiveId.c_str());
+
+    struct stat sb;
+    if (lstat(path.c_str(), &sb) != 0) {
+        if (errno == ENOENT) return ok();  // already gone -- not an error
+        return error(StringPrintf("deleteBackupArchive: stat %s failed: %s",
+                path.c_str(), strerror(errno)));
+    }
+    if (!S_ISREG(sb.st_mode)) {
+        return error(StringPrintf("deleteBackupArchive: %s is not a regular file",
+                path.c_str()));
+    }
+    if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+        return error(StringPrintf("deleteBackupArchive: unlink %s failed: %s",
+                path.c_str(), strerror(errno)));
+    }
+    return ok();
+}
+// ---- end: installd-owned .vbak archive I/O on user-visible storage ----
+
+// Enumerate the .vbak archive ids for a user. installd performs the readdir on
+// /data/media so system_server never lists the directory itself -- that lets the
+// system_server domain drop media_rw_data_file:dir search/read as well.
+binder::Status InstalldNativeService::listBackupArchives(int32_t userId,
+        std::vector<std::string>* _aidl_return) {
+    ENFORCE_UID(AID_SYSTEM);
+    ENFORCE_VALID_USER(userId);
+    _aidl_return->clear();
+    const std::string dir = StringPrintf("/data/media/%d/AppDataBackup", userId);
+    std::unique_ptr<DIR, decltype(&closedir)> d(opendir(dir.c_str()), closedir);
+    if (d == nullptr) {
+        if (errno == ENOENT) {
+            return ok();  // no backups taken yet
+        }
+        return error(StringPrintf("Failed to open %s: %s", dir.c_str(), strerror(errno)));
+    }
+    const std::string ext = ".vbak";
+    struct dirent* ent;
+    while ((ent = readdir(d.get())) != nullptr) {
+        std::string name(ent->d_name);
+        if (name == "." || name == "..") {
+            continue;
+        }
+        if (name.size() <= ext.size() ||
+                name.compare(name.size() - ext.size(), ext.size(), ext) != 0) {
+            continue;
+        }
+        const std::string full = StringPrintf("%s/%s", dir.c_str(), name.c_str());
+        struct stat st;
+        if (lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;  // skip dirs, symlinks, dangling entries
+        }
+        _aidl_return->push_back(name.substr(0, name.size() - ext.size()));
+    }
+    return ok();
+}
+// ---- end: installd-owned .vbak archive I/O on user-visible storage ----
+
 
 binder::Status InstalldNativeService::restoreAppDataSnapshot(
         const std::optional<std::string>& volumeUuid, const std::string& packageName,
